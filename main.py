@@ -4,6 +4,7 @@ from fastapi import FastAPI, Form, Request, File, UploadFile
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, RedirectResponse
+from starlette.middleware.sessions import SessionMiddleware
 import mysql.connector
 import pandas as pd
 from pandas.errors import EmptyDataError
@@ -20,6 +21,9 @@ from sklearn.linear_model import LinearRegression
 from feature_column_pca import append_new_feature_using_pca
 
 app = FastAPI()
+
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "dev-session-secret-change-in-production")
+app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET)
 
 # ---------------- PATH SETUP ----------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -285,6 +289,19 @@ def initialize_database():
     )
     """)
 
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS admins (
+        admin_id VARCHAR(50) PRIMARY KEY,
+        password VARCHAR(100) NOT NULL
+    )
+    """)
+    cursor.execute("SELECT COUNT(*) FROM admins")
+    if cursor.fetchone()[0] == 0:
+        cursor.execute(
+            "INSERT INTO admins (admin_id, password) VALUES (%s, %s)",
+            ("admin", "admin123"),
+        )
+
     conn.commit()
     cursor.close()
     conn.close()
@@ -305,6 +322,13 @@ def classify(cgpa):
     else:
         return "Low Performer"
 
+
+def require_admin_session(request: Request):
+    if not request.session.get("is_admin"):
+        return RedirectResponse(url="/", status_code=303)
+    return None
+
+
 # ---------------- ROUTES ----------------
 
 @app.get("/admin")
@@ -312,6 +336,9 @@ def admin_page(request: Request):
     """
     Admin panel: compulsory features always included; optional features as checkboxes.
     """
+    redir = require_admin_session(request)
+    if redir:
+        return redir
     optional_columns = get_dataset_columns()
     config = load_feature_config()
     selected_optional = config.get("optional_features", [])
@@ -341,6 +368,9 @@ def admin_update(
     """
     Save selected optional features, retrain the model, redirect with success.
     """
+    redir = require_admin_session(request)
+    if redir:
+        return redir
     selected_optional = features or []
     save_feature_config(selected_optional)
     retrain_model()
@@ -369,6 +399,9 @@ async def add_derived_feature(
     Add a new derived feature: upload any CSV, create dynamic table from feature_name,
     insert all rows, write new_feature.csv, redirect to admin. No fixed column validation.
     """
+    redir = require_admin_session(request)
+    if redir:
+        return redir
     selected = selected_features or []
 
     if len(selected) != 3:
@@ -598,8 +631,55 @@ def login_page(request: Request):
     return templates.TemplateResponse("login.html", {"request": request})
 
 
+@app.get("/logout")
+def logout(request: Request):
+    request.session.clear()
+    return RedirectResponse(url="/", status_code=303)
+
+
 @app.post("/login")
-def login(request: Request, enrolment: str = Form(...), password: str = Form(...)):
+def login(
+    request: Request,
+    role: str = Form(...),
+    password: str = Form(...),
+    enrolment: Optional[str] = Form(None),
+    admin_id: Optional[str] = Form(None),
+):
+    if role == "admin":
+        aid = (admin_id or "").strip()
+        if not aid:
+            return templates.TemplateResponse(
+                "login.html",
+                {"request": request, "error": "Admin ID is required"},
+            )
+        conn = mysql.connector.connect(**DB_CONFIG, database=DATABASE_NAME)
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute("SELECT * FROM admins WHERE admin_id=%s", (aid,))
+        row = cursor.fetchone()
+        cursor.close()
+        conn.close()
+        if not row:
+            return templates.TemplateResponse(
+                "login.html",
+                {"request": request, "error": "Admin ID not found"},
+            )
+        if row["password"] != password:
+            return templates.TemplateResponse(
+                "login.html",
+                {"request": request, "error": "Incorrect password"},
+            )
+        request.session["is_admin"] = True
+        return RedirectResponse(url="/admin", status_code=303)
+
+    if role != "student":
+        return templates.TemplateResponse(
+            "login.html",
+            {"request": request, "error": "Invalid login role"},
+        )
+
+    request.session.pop("is_admin", None)
+
+    enrolment = (enrolment or "").strip()
 
     # 🔹 Validate Enrolment Format
     if not re.match(r"^SOE\d{3}$", enrolment):
